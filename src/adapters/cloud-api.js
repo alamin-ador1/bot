@@ -48,10 +48,11 @@ app.post('/webhook', async (req, res) => {
     else if (msg.type === 'interactive') {
       text = msg.interactive.button_reply?.title || msg.interactive.list_reply?.title || '';
     }
+    const media = ['image', 'document', 'video', 'audio', 'sticker'].includes(msg.type);
     console.log(`📩 ${msg.from}: ${text || `[${msg.type}]`}`);
 
     try {
-      for (const out of bot.handle(msg.from, text)) await sendText(out.to, out.text);
+      for (const out of bot.handle(msg.from, text, { media })) await sendText(out.to, out.text);
     } catch (err) {
       console.error('Error:', err);
     }

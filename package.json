@@ -1,7 +1,7 @@
 {
-  "name": "whatsapp-order-bot",
+  "name": "nexora-whatsapp-bot",
   "version": "1.0.0",
-  "description": "WhatsApp auto-reply ও order নেওয়ার bot",
+  "description": "Nexora AI-এর WhatsApp bot: auto-reply ও অর্ডার নেওয়া",
   "main": "src/adapters/cloud-api.js",
   "scripts": {
     "start": "node src/adapters/cloud-api.js",

@@ -6,7 +6,7 @@ const { Bot } = require('./bot');
 const { OrderStore } = require('./store');
 
 const ADMIN = process.env.ADMIN_NUMBER || '8801700000000';
-const bot = new Bot({ store: new OrderStore(null), adminNumber: ADMIN }); // টেস্টে ফাইলে সেভ হবে না
+const bot = new Bot({ store: new OrderStore({ file: null, sheetUrl: null }), adminNumber: ADMIN }); // টেস্টে ফাইলে সেভ হবে না
 let me = '8801811111111';
 
 console.log(`🧪 টেস্ট মোড। আপনি এখন কাস্টমার +${me}। অ্যাডমিন: +${ADMIN}`);

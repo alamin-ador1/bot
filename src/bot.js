@@ -1,279 +1,499 @@
 // ==============================================
-// Bot-এর মূল logic। এটা WhatsApp-এর ধরন জানে না:
-// handle(from, text) একটা মেসেজ নেয় আর কাকে কী পাঠাতে হবে তার লিস্ট ফেরত দেয়।
-// তাই একই কোড Cloud API, whatsapp-web.js আর টার্মিনাল টেস্ট, সব জায়গায় চলে।
+// Nexora AI WhatsApp bot-এর মূল logic।
+// handle(from, text) একটা মেসেজ নেয় আর কাকে কী পাঠাতে হবে তার লিস্ট ফেরত দেয়:
+// [{ to, text }]। WhatsApp-এর সাথে যোগাযোগ adapters/ ফোল্ডারের কাজ।
 // ==============================================
 const defaultConfig = require('./config');
 const { OrderStore } = require('./store');
 
 const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
+const toAsciiDigits = s => String(s || '').replace(/[০-৯]/g, d => String(BN_DIGITS.indexOf(d)));
 
-// বাংলা সংখ্যা -> ইংরেজি, ছোট হাতের অক্ষর, বাড়তি স্পেস বাদ
+// ছোট হাতের অক্ষর, বাংলা সংখ্যা → ইংরেজি, বাড়তি স্পেস বাদ
 function normalize(text) {
-  return String(text || '')
-    .replace(/[০-৯]/g, d => String(BN_DIGITS.indexOf(d)))
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
+  return toAsciiDigits(text).toLowerCase().trim().replace(/\s+/g, ' ');
 }
 
-// keyword মেলানোর জন্য যতিচিহ্ন সরিয়ে দুই পাশে স্পেস দেওয়া হয়,
-// যাতে "hi" শব্দটা "this"-এর ভিতরে ভুল করে না মেলে
+// keyword মেলানোর জন্য: যতিচিহ্ন বাদ, দুই পাশে স্পেস
 function padded(text) {
-  return ' ' + normalize(text).replace(/[!?.,;:।'"()]/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
+  return ' ' + normalize(text).replace(/[!?.,;:।'"()*_~·\-]/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
 }
 
-const is = (text, words) => words.includes(text);
+// ইংরেজি keyword পুরো শব্দ হিসেবে মেলে, বাংলা keyword যেকোনো জায়গায়
+function matches(paddedText, keyword) {
+  const k = padded(keyword).trim();
+  if (!k) return false;
+  return /[a-z0-9]/.test(k[0]) ? paddedText.includes(` ${k} `) : paddedText.includes(k);
+}
+
+// 01712345678 / +8801712345678 / 8801712345678@c.us → 8801712345678
+function normNumber(n) {
+  const d = String(n || '').replace(/@.*$/, '').replace(/\D/g, '');
+  return /^01\d{9}$/.test(d) ? '88' + d : d;
+}
 
 const CMD = {
-  menu: ['menu', 'মেনু', 'মেন্যু'],
-  order: ['order', 'অর্ডার', 'অডার', 'kinbo', 'কিনবো'],
-  cancel: ['cancel', 'বাতিল', 'cancel order'],
-  help: ['help', 'সাহায্য', 'হেল্প', '?'],
-  status: ['status', 'my orders', 'স্ট্যাটাস', 'আমার অর্ডার'],
-  done: ['done', 'শেষ', 'ok', 'ওকে', 'finish', '0'],
-  yes: ['yes', 'y', 'ha', 'haa', 'hya', 'হ্যাঁ', 'হা', 'জি', 'confirm', '1'],
+  plans: ['plans', 'plan', 'menu', 'list', 'প্ল্যান', 'মেনু'],
+  order: ['order', 'buy', 'kinbo', 'kinte chai', 'অর্ডার', 'কিনবো', 'কিনতে চাই'],
+  cancel: ['cancel', 'বাতিল', 'stop'],
+  help: ['help', 'সাহায্য', 'হেল্প', '?', 'commands'],
+  status: ['status', 'my order', 'my orders', 'স্ট্যাটাস', 'আমার অর্ডার'],
+  human: ['agent', 'human', 'support', 'admin', 'call', 'মানুষ', 'এজেন্ট', 'সাপোর্ট'],
+  back: ['bot'],
+  yes: ['yes', 'y', 'ha', 'haa', 'hya', 'ji', 'hmm', 'ok', 'confirm', 'হ্যাঁ', 'হা', 'জি', 'ঠিক আছে'],
   no: ['no', 'n', 'na', 'না'],
+};
+const is = (text, list) => list.includes(text);
+
+const STATUS = {
+  new: '⏳ পেমেন্ট যাচাই হচ্ছে',
+  verified: '🔄 পেমেন্ট পেয়েছি, Activation চলছে',
+  active: '✅ Active',
+  rejected: '❌ বাতিল',
 };
 
 class Bot {
-  constructor({ config = defaultConfig, store = new OrderStore(), adminNumber = process.env.ADMIN_NUMBER } = {}) {
-    this.config = config;
+  constructor({ config = defaultConfig, store = new OrderStore(), adminNumber = process.env.ADMIN_NUMBER, now = () => Date.now() } = {}) {
+    this.c = config;
     this.store = store;
-    this.adminNumber = adminNumber ? String(adminNumber).replace(/\D/g, '') : null;
-    this.sessions = new Map(); // customer number -> { step, cart, name, address }
+    this.admin = adminNumber ? normNumber(adminNumber) : null;
+    this.now = now;
+    this.sessions = new Map(); // নম্বর → চলমান অর্ডারের তথ্য
+    this.humanMode = new Map(); // নম্বর → কতক্ষণ পর্যন্ত bot চুপ থাকবে
   }
 
+  // ---------- ছোট সাহায্যকারী ----------
   money(n) {
-    return `${this.config.currency}${n}`;
+    return `${this.c.currency}${Number(n).toLocaleString('en-US')}`;
   }
 
-  menuText() {
-    const lines = this.config.menu.map(i => `*${i.id}.* ${i.name} — ${this.money(i.price)}`);
-    return `📋 *${this.config.shopName}-এর মেনু*\n\n${lines.join('\n')}\n\n🛒 অর্ডার করতে লিখুন: *order*`;
+  findPlan(text) {
+    const t = normalize(text);
+    if (/^\d+$/.test(t)) return this.c.plans.find(p => p.id === Number(t)) || null;
+    const p = padded(text);
+    let best = null;
+    let bestLen = 0;
+    for (const plan of this.c.plans) {
+      for (const a of [plan.siteName, ...(plan.aliases || [])]) {
+        const len = padded(a).trim().length;
+        if (len > bestLen && matches(p, a)) { best = plan; bestLen = len; }
+      }
+    }
+    return best;
+  }
+
+  paymentInfo(pm, amount) {
+    const amt = amount ? ` *${this.money(amount)}*` : '';
+    return pm.bank
+      ? `${pm.details}${amount ? `\nপাঠাবেন:${amt}` : ''}`
+      : `📱 *${pm.key}* (Personal): *${pm.number}*\nSend Money${amt}`;
+  }
+
+  fill(template) {
+    return template
+      .replace(/\{shop\}/g, this.c.shop.name)
+      .replace(/\{website\}/g, this.c.shop.website)
+      .replace(/\{whatsapp\}/g, this.c.shop.whatsapp)
+      .replace(/\{facebook\}/g, this.c.shop.facebook)
+      .replace(/\{plans\}/g, () => this.plansText())
+      .replace(/\{payments\}/g, () => this.c.payments.map(pm => this.paymentInfo(pm)).join('\n\n'));
+  }
+
+  plansText() {
+    const lines = this.c.plans.map(p =>
+      `*${p.id}.* ${p.siteName}: *${this.money(p.price)}* (${p.duration})${p.bankOnly ? ' 🏦' : ''}\n     ${p.bestFor}`);
+    return (
+      `📋 *${this.c.shop.name}-এর প্ল্যান* (সবগুলোতে Full Warranty)\n\n${lines.join('\n')}\n\n` +
+      '🏦 = শুধু Bank transfer\n\nবিস্তারিত জানতে প্ল্যানের নাম লিখুন (যেমন *claude pro*)\n🛒 অর্ডার করতে লিখুন *order*'
+    );
+  }
+
+  planDetail(p) {
+    return (
+      `*${p.siteName}*: *${this.money(p.price)}* (${p.duration})\n` +
+      `সেরা: ${p.bestFor}\n\n${p.features.map(f => `• ${f}`).join('\n')}\n` +
+      `${p.bankOnly ? '\n🏦 এই প্ল্যানে শুধু Bank transfer নেওয়া হয়।\n' : ''}` +
+      `${p.shared ? '' : '\n📧 আপনার নিজের Email-এ Active করা হবে, Full Warranty সহ।\n'}` +
+      `\n🛒 অর্ডার করতে লিখুন: *order ${p.id}*`
+    );
   }
 
   helpText() {
     return (
-      'ℹ️ *কমান্ডসমূহ*\n\n' +
-      '*menu* — মেনু দেখুন\n' +
-      '*order* — নতুন অর্ডার শুরু করুন\n' +
-      '*status* — আপনার অর্ডারের অবস্থা\n' +
-      '*cancel* — চলমান অর্ডার বাতিল\n' +
-      '*help* — এই লিস্ট'
+      'ℹ️ *যা যা লিখতে পারেন*\n\n' +
+      '*plans*: সব প্ল্যান ও দাম\n' +
+      '*order*: নতুন অর্ডার\n' +
+      '*status*: আপনার অর্ডারের অবস্থা\n' +
+      '*cancel*: চলমান অর্ডার বাতিল\n' +
+      '*agent*: মানুষের সাথে কথা বলুন\n\n' +
+      'এছাড়া warranty, refund, payment, email ইত্যাদি নিয়ে প্রশ্ন করতে পারেন।\n' +
+      `🌐 ${this.c.shop.website}`
     );
-  }
-
-  cartSummary(cart) {
-    const lines = cart.map(c => `• ${c.name} × ${c.qty} = ${this.money(c.price * c.qty)}`);
-    const subtotal = cart.reduce((s, c) => s + c.price * c.qty, 0);
-    return { text: lines.join('\n'), subtotal, total: subtotal + this.config.deliveryCharge };
-  }
-
-  // "1" / "1 2" / "1x2" / "1x2, 3x1" -> [{id, qty}] ; না মিললে null
-  parseItems(text) {
-    const parts = text.split(/[,\n]+/).map(p => p.trim()).filter(Boolean);
-    const out = [];
-    for (const p of parts) {
-      const m = p.match(/^(\d+)(?:\s*(?:x|\*|×|টা|ta)?\s*(\d+))?\s*(?:টা|ta)?$/);
-      if (!m) return null;
-      out.push({ id: Number(m[1]), qty: m[2] ? Number(m[2]) : 1 });
-    }
-    return out.length ? out : null;
   }
 
   // ---------- মূল entry point ----------
-  // ফেরত দেয়: [{ to, text }]
-  handle(from, rawText) {
-    from = String(from).replace(/\D/g, '');
-    const text = normalize(rawText);
+  handle(fromRaw, rawText, { media = false } = {}) {
+    const from = normNumber(fromRaw);
+    const raw = String(rawText || '').trim();
+    const text = normalize(raw);
     const reply = msg => [{ to: from, text: msg }];
+
+    // অ্যাডমিন কমান্ড
+    if (this.admin && from === this.admin) {
+      const r = this.handleAdmin(raw);
+      if (r) return r;
+    }
+
+    // মানুষের সাথে কথা চলছে: bot চুপ
+    const until = this.humanMode.get(from);
+    if (until && until > this.now()) {
+      if (is(text, CMD.back)) {
+        this.humanMode.delete(from);
+        return reply(`🤖 Bot আবার চালু হয়েছে।\n\n${this.helpText()}`);
+      }
+      return [];
+    }
+    if (until) this.humanMode.delete(from);
+
+    // ওয়েবসাইটের অর্ডার ফর্ম থেকে আসা মেসেজ
+    if (/i want to order/i.test(raw) && /trx\s*id\s*:/i.test(raw)) {
+      this.sessions.delete(from);
+      return this.websiteOrder(from, raw);
+    }
+
+    // পুরোনো (ঝুলে থাকা) অর্ডার সেশন মুছে ফেলা
+    let session = this.sessions.get(from);
+    if (session && this.now() - session.at > this.c.sessionTimeoutMinutes * 60000) {
+      this.sessions.delete(from);
+      session = null;
+    }
+
+    if (media) {
+      if (session && session.step === 'trx') {
+        return reply('🖼️ স্ক্রিনশট পেয়েছি, ধন্যবাদ! তবে অর্ডার নিশ্চিত করতে *Transaction ID (TrxID)* টা লিখে পাঠান।');
+      }
+      return reply('🖼️ ধন্যবাদ! আমি শুধু লেখা পড়তে পারি। পেমেন্টের জন্য হলে *TrxID* লিখে পাঠান, অথবা *agent* লিখুন, একজন প্রতিনিধি দেখবেন।');
+    }
 
     if (!text) return reply(this.helpText());
 
-    // অ্যাডমিন কমান্ড
-    if (this.adminNumber && from === this.adminNumber) {
-      const adminResult = this.handleAdmin(text);
-      if (adminResult) return adminResult;
-    }
-
-    const session = this.sessions.get(from);
-
     // যেকোনো সময় চলা কমান্ড
-    if (is(text, CMD.cancel)) {
-      if (session) {
-        this.sessions.delete(from);
-        return reply('❌ আপনার অর্ডার বাতিল করা হয়েছে। আবার অর্ডার করতে লিখুন *order*');
+    if (is(text, CMD.human)) {
+      this.humanMode.set(from, this.now() + this.c.humanModeHours * 3600000);
+      this.sessions.delete(from);
+      const out = reply('👤 ঠিক আছে, একজন প্রতিনিধি শীঘ্রই আপনার সাথে কথা বলবেন। আপনার প্রশ্নটা লিখে রাখুন।\n\n(Bot-এ ফিরতে লিখুন *bot*)');
+      if (this.admin && this.admin !== from) {
+        out.push({ to: this.admin, text: `👤 +${from} মানুষের সাথে কথা বলতে চান। Bot ওই চ্যাটে ${this.c.humanModeHours} ঘণ্টা চুপ থাকবে।\nআগেই চালু করতে: *bot on ${from}*` });
       }
-      return reply('আপনার কোনো চলমান অর্ডার নেই।');
+      return out;
     }
-    if (is(text, CMD.menu)) return reply(this.menuText());
+    if (is(text, CMD.cancel)) {
+      if (!session) return reply('আপনার কোনো চলমান অর্ডার নেই।');
+      this.sessions.delete(from);
+      return reply('❌ অর্ডার বাতিল করা হয়েছে। আবার অর্ডার করতে লিখুন *order*');
+    }
     if (is(text, CMD.help)) return reply(this.helpText());
+    if (is(text, CMD.plans)) return reply(this.plansText() + (session ? '\n\n(আপনার অর্ডার চলছে, আগের প্রশ্নের উত্তর দিন অথবা *cancel*)' : ''));
     if (is(text, CMD.status) && !session) return reply(this.statusText(from));
 
-    if (session) return this.continueOrder(from, session, text, String(rawText).trim());
-
-    if (is(text, CMD.order)) {
-      this.sessions.set(from, { step: 'cart', cart: [] });
+    // order / order 2 / order claude pro
+    const orderWord = CMD.order.find(w => text === w || text.startsWith(w + ' '));
+    if (orderWord && (!session || session.step === 'plan')) {
+      const s = { step: 'plan', at: this.now() };
+      this.sessions.set(from, s);
+      const rest = text.slice(orderWord.length).trim();
+      const plan = rest && this.findPlan(rest);
+      if (plan) return this.choosePlan(from, s, plan);
       return reply(
-        this.menuText().replace(/\n\n🛒.*$/, '') +
-          '\n\n✍️ আইটেম নম্বর আর পরিমাণ লিখুন। যেমন:\n' +
-          '*1* (১টা বিরিয়ানি)\n*1 2* (২টা বিরিয়ানি)\n*1x2, 3x1* (একসাথে কয়েকটা)\n\n' +
-          'বাতিল করতে লিখুন *cancel*',
+        `${this.plansText().replace(/\n\nবিস্তারিত[\s\S]*$/, '')}\n\n✍️ কোন প্ল্যান নেবেন? নম্বর লিখুন (১-${this.c.plans.length})\nবাতিল করতে *cancel*`,
       );
     }
 
-    // Auto-reply
-    const p = padded(rawText);
-    for (const rule of this.config.autoReplies) {
-      if (rule.keywords.some(k => p.includes(padded(k)))) {
-        return reply(rule.reply.replace(/\{shop\}/g, this.config.shopName));
-      }
+    if (session) {
+      session.at = this.now();
+      return this.continueOrder(from, session, text, raw);
     }
 
-    // কিছুই না মিললে
-    return reply(
-      `দুঃখিত, বুঝতে পারিনি 😅\n\n${this.helpText()}`,
-    );
+    return reply(this.autoReply(raw));
   }
 
-  continueOrder(from, s, text, rawText) {
+  autoReply(raw) {
+    const p = padded(raw);
+    const hit = list => list.find(rule => rule.keywords.some(k => matches(p, k)));
+
+    const f = hit(this.c.faq);
+    if (f) return this.fill(f.reply);
+
+    const plan = this.findPlan(raw);
+    if (plan) return this.planDetail(plan);
+
+    const g = hit(this.c.generalReplies);
+    if (g) return this.fill(g.reply);
+
+    return `দুঃখিত, বুঝতে পারিনি 😅\n\n${this.helpText()}\n\nমানুষের সাথে কথা বলতে লিখুন *agent*`;
+  }
+
+  // ---------- ধাপে ধাপে অর্ডার ----------
+  choosePlan(from, s, plan) {
+    s.plan = plan;
+    s.step = 'name';
+    return [{
+      to: from,
+      text: `✅ *${plan.siteName}*: ${this.money(plan.price)} (${plan.duration})${plan.shared ? '\n⚠️ Shared account: অন্য ইউজাররা আপনার চ্যাট দেখতে পারে।' : ''}\n\n👤 আপনার নাম লিখুন:`,
+    }];
+  }
+
+  askPayment(s) {
+    const list = this.c.payments
+      .filter(pm => !s.plan.bankOnly || pm.bank)
+      .map(pm => `*${pm.id}.* ${pm.key}`)
+      .join('\n');
+    s.step = 'method';
+    return `💳 কোন মাধ্যমে পেমেন্ট করবেন? নম্বর লিখুন:\n\n${list}${s.plan.bankOnly ? '\n\n(এই প্ল্যানে শুধু Bank transfer নেওয়া হয়)' : ''}`;
+  }
+
+  continueOrder(from, s, text, raw) {
     const reply = msg => [{ to: from, text: msg }];
 
     switch (s.step) {
-      case 'cart': {
-        if (is(text, CMD.done) || is(text, CMD.order)) {
-          if (!s.cart.length) return reply('আপনার কার্ট খালি। আগে অন্তত একটা আইটেম নম্বর লিখুন (যেমন *1*)।');
-          s.step = 'name';
-          return reply('👤 আপনার নাম লিখুন:');
-        }
-        const items = this.parseItems(text);
-        if (!items) {
-          return reply('⚠️ বুঝতে পারিনি। আইটেম নম্বর লিখুন (যেমন *1* বা *1 2*), শেষ হলে *done*, বাতিল করতে *cancel*।');
-        }
-        const errors = [];
-        for (const { id, qty } of items) {
-          const item = this.config.menu.find(i => i.id === id);
-          if (!item) { errors.push(`${id} নম্বরে কোনো আইটেম নেই`); continue; }
-          if (qty < 1 || qty > 50) { errors.push(`${item.name}: পরিমাণ ১-৫০ এর মধ্যে দিন`); continue; }
-          const existing = s.cart.find(c => c.id === id);
-          if (existing) existing.qty += qty;
-          else s.cart.push({ id, name: item.name, price: item.price, qty });
-        }
-        const err = errors.length ? `⚠️ ${errors.join('\n⚠️ ')}\n\n` : '';
-        if (!s.cart.length) return reply(err + 'আবার চেষ্টা করুন।');
-        const { text: cartText, subtotal } = this.cartSummary(s.cart);
-        return reply(
-          `${err}🛒 *আপনার কার্ট*\n${cartText}\n\nমোট: ${this.money(subtotal)}\n\n` +
-            'আরও যোগ করতে আইটেম নম্বর লিখুন, শেষ হলে লিখুন *done*',
-        );
+      case 'plan': {
+        const plan = this.findPlan(text);
+        if (!plan) return reply(`⚠️ প্ল্যানের নম্বর লিখুন (১-${this.c.plans.length}), প্ল্যান দেখতে *plans*, বাতিল করতে *cancel*`);
+        return this.choosePlan(from, s, plan);
       }
 
       case 'name': {
-        if (rawText.length < 2 || rawText.length > 60) return reply('অনুগ্রহ করে সঠিক নাম লিখুন:');
-        s.name = rawText;
-        s.step = 'address';
-        return reply('📍 ডেলিভারির পূর্ণ ঠিকানা লিখুন (এলাকা, রোড, বাসা নম্বর):');
+        if (raw.length < 2 || raw.length > 60 || /^\d+$/.test(text)) return reply('অনুগ্রহ করে আপনার নাম লিখুন:');
+        s.name = raw;
+        if (s.plan.shared) return reply(`ধন্যবাদ ${s.name}! Shared Account-এ Email লাগবে না, পেমেন্টের পর আমরা লগইন Email ও OTP পাঠাব।\n\n${this.askPayment(s)}`);
+        s.step = 'email';
+        return reply('📧 কোন Email-এ Active করব? আপনার Personal Gmail/Email লিখুন:');
       }
 
-      case 'address': {
-        if (rawText.length < 8) return reply('ঠিকানাটা একটু বিস্তারিত লিখুন (এলাকা, রোড, বাসা নম্বর):');
-        s.address = rawText;
-        s.step = 'confirm';
-        const { text: cartText, subtotal, total } = this.cartSummary(s.cart);
+      case 'email': {
+        const email = raw.replace(/\s/g, '');
+        if (!/^\S+@\S+\.\S+$/.test(email)) return reply('⚠️ সঠিক Email লিখুন (যেমন yourname@gmail.com):');
+        s.email = email.toLowerCase();
+        return reply(this.askPayment(s));
+      }
+
+      case 'method': {
+        const pm = this.c.payments.find(x =>
+          String(x.id) === text || normalize(x.key) === text || (text === 'bank' && x.bank) || (text === 'bikash' && x.key === 'bKash'));
+        if (!pm) return reply('⚠️ তালিকা থেকে পেমেন্টের নম্বর লিখুন।');
+        if (s.plan.bankOnly && !pm.bank) return reply('⚠️ এই প্ল্যানে শুধু Bank transfer নেওয়া হয়। *1* লিখুন।');
+        s.payment = pm;
+        s.step = 'sender';
         return reply(
-          '🧾 *অর্ডার যাচাই করুন*\n\n' +
-            `${cartText}\n\n` +
-            `সাবটোটাল: ${this.money(subtotal)}\n` +
-            `ডেলিভারি: ${this.money(this.config.deliveryCharge)}\n` +
-            `*মোট: ${this.money(total)}*\n\n` +
-            `👤 ${s.name}\n📍 ${s.address}\n📞 +${from}\n\n` +
-            'সব ঠিক থাকলে লিখুন *yes*, বাতিল করতে *no*',
+          `${this.paymentInfo(pm, s.plan.price)}\n\n` +
+            `${pm.bank ? '' : '⚠️ শুধু *Send Money* করুন, Cash Out বা Payment অপশন ব্যবহার করবেন না।\n\n'}` +
+            `টাকা পাঠানোর পর লিখুন, ${pm.bank ? '*কোন Account নম্বর থেকে* পাঠিয়েছেন:' : '*কোন নম্বর থেকে* পাঠিয়েছেন (01XXXXXXXXX):'}`,
+        );
+      }
+
+      case 'sender': {
+        const pm = s.payment;
+        let v = toAsciiDigits(raw).replace(/[\s-]/g, '');
+        if (!pm.bank) v = v.replace(/^\+?88/, '');
+        const err = pm.bank
+          ? !/^\d{6,20}$/.test(v) && 'যে Account থেকে টাকা পাঠিয়েছেন সেই Account নম্বর লিখুন (শুধু সংখ্যা)।'
+          : pm.key === 'Rocket'
+            ? !/^01[3-9]\d{8,9}$/.test(v) && 'Rocket নম্বর 11 বা 12 সংখ্যার হতে হবে (01 দিয়ে শুরু)।'
+            : !/^01[3-9]\d{8}$/.test(v) && 'নম্বর 11 সংখ্যার হতে হবে (01XXXXXXXXX)।';
+        if (err) return reply(`⚠️ ${err}`);
+        s.sender = v;
+        s.step = 'trx';
+        return reply(`🧾 এবার *${pm.bank ? 'Transaction / Reference ID' : 'Transaction ID (TrxID)'}* লিখুন:`);
+      }
+
+      case 'trx': {
+        const trx = toAsciiDigits(raw).trim().toUpperCase().replace(/^TRX\s*ID\s*:?\s*/, '');
+        if (!/^[A-Z0-9\-/]{4,30}$/.test(trx)) return reply('⚠️ সঠিক Transaction ID লিখুন (শুধু অক্ষর ও সংখ্যা)।');
+        const dup = this.store.byTrx(trx);
+        if (dup) return reply(`⚠️ এই TrxID দিয়ে আগেই অর্ডার *${dup.id}* নেওয়া হয়েছে। ভুল হলে সঠিক TrxID লিখুন, অথবা *agent* লিখুন।`);
+        s.trx = trx;
+        s.step = 'confirm';
+        return reply(
+          `🧾 *অর্ডার যাচাই করুন*\n\n${this.orderLines({
+            plan: s.plan.siteName, duration: s.plan.duration, total: s.plan.price, name: s.name,
+            email: s.email, payment: s.payment.key, sender: s.sender, trx: s.trx,
+          })}\n\nসব ঠিক থাকলে লিখুন *yes*, বাতিল করতে *no*\n(অর্ডার দিলে আপনি শর্তাবলী ও রিফান্ড নীতি মেনে নিচ্ছেন)`,
         );
       }
 
       case 'confirm': {
         if (is(text, CMD.no)) {
           this.sessions.delete(from);
-          return reply('❌ অর্ডার বাতিল করা হয়েছে। আবার অর্ডার করতে লিখুন *order*');
+          return reply('❌ অর্ডার বাতিল করা হয়েছে। টাকা পাঠিয়ে থাকলে *agent* লিখুন, আমরা দেখে নেব।');
         }
         if (!is(text, CMD.yes)) return reply('নিশ্চিত করতে *yes* অথবা বাতিল করতে *no* লিখুন।');
-
-        const { subtotal, total } = this.cartSummary(s.cart);
-        const order = this.store.add({
-          customer: from,
-          name: s.name,
-          address: s.address,
-          items: s.cart,
-          subtotal,
-          deliveryCharge: this.config.deliveryCharge,
-          total,
-        });
         this.sessions.delete(from);
-
-        const out = reply(
-          `✅ ধন্যবাদ ${s.name}! আপনার অর্ডার নেওয়া হয়েছে।\n\n` +
-            `অর্ডার নম্বর: *${order.id}*\nমোট: *${this.money(total)}*\n\n` +
-            'শীঘ্রই আমরা যোগাযোগ করব। অবস্থা জানতে লিখুন *status*',
-        );
-        if (this.adminNumber && this.adminNumber !== from) {
-          out.push({ to: this.adminNumber, text: this.adminOrderText(order) });
-        }
-        return out;
+        return this.saveOrder(from, {
+          plan: s.plan.siteName, duration: s.plan.duration, total: s.plan.price, name: s.name,
+          email: s.plan.shared ? null : s.email, shared: !!s.plan.shared,
+          payment: s.payment.key, sender: s.sender, trx: s.trx, source: 'chat',
+        });
       }
     }
-    // অজানা অবস্থা হলে session রিসেট
     this.sessions.delete(from);
     return reply(this.helpText());
   }
 
+  orderLines(o) {
+    return [
+      `📦 প্ল্যান: *${o.plan}* (${o.duration})`,
+      `💰 মোট: *${this.money(o.total)}*`,
+      `👤 নাম: ${o.name}`,
+      o.email ? `📧 Email: ${o.email}` : '📧 লগইন: Shared account (আমরা পাঠাব)',
+      `💳 পেমেন্ট: ${o.payment}`,
+      `📤 পাঠানো হয়েছে: ${o.sender}`,
+      `🧾 TrxID: ${o.trx}`,
+    ].join('\n');
+  }
+
+  saveOrder(from, data) {
+    const o = this.store.add({ customer: from, ...data });
+    const out = [{
+      to: from,
+      text:
+        `✅ ধন্যবাদ ${o.name}! আপনার অর্ডার নেওয়া হয়েছে।\n\nঅর্ডার নম্বর: *${o.id}*\n\n` +
+        'আমরা পেমেন্ট যাচাই করে Activation শুরু করব। সাধারণত কয়েক ঘণ্টার মধ্যে Active হয়ে যায়।\n' +
+        'অবস্থা জানতে যেকোনো সময় লিখুন *status*',
+    }];
+    if (this.admin && this.admin !== from) {
+      out.push({
+        to: this.admin,
+        text:
+          `🔔 *নতুন অর্ডার ${o.id}*${o.source === 'website' ? ' (ওয়েবসাইট)' : ''}\n\n${this.orderLines(o)}\n📞 +${o.customer}` +
+          `${o.warning ? `\n\n⚠️ ${o.warning}` : ''}\n\n` +
+          `পেমেন্ট পেলে: *ok ${o.id}*\nActive হলে: *active ${o.id}*\nবাতিল: *reject ${o.id} কারণ*`,
+      });
+    }
+    return out;
+  }
+
+  // ওয়েবসাইটের ফর্ম থেকে পাঠানো মেসেজ পড়ে সরাসরি অর্ডার নেওয়া
+  websiteOrder(from, raw) {
+    const field = name => {
+      const m = raw.match(new RegExp(`^\\s*${name}\\s*:\\s*(.+)$`, 'im'));
+      return m ? m[1].trim() : '';
+    };
+    const planName = field('Plan');
+    const plan = this.c.plans.find(p => normalize(p.siteName) === normalize(planName)) || this.findPlan(planName);
+    const total = Number(toAsciiDigits(field('Total')).replace(/\D/g, '')) || (plan ? plan.price : 0);
+    const trx = field('TrxID').toUpperCase();
+    const email = field('Email');
+    const payRaw = field('Payment');
+    const pm = this.c.payments.find(x => normalize(payRaw).startsWith(normalize(x.key)));
+
+    if (!trx) return [{ to: from, text: '⚠️ অর্ডারে TrxID পাইনি। TrxID সহ আবার পাঠান, অথবা *order* লিখে এখানেই অর্ডার করুন।' }];
+    const dup = this.store.byTrx(trx);
+    if (dup) return [{ to: from, text: `এই অর্ডারটা আগেই পেয়েছি ✅ অর্ডার নম্বর *${dup.id}*। অবস্থা জানতে লিখুন *status*` }];
+
+    const warnings = [];
+    if (!plan) warnings.push(`প্ল্যান "${planName}" config-এ পাওয়া যায়নি`);
+    else if (total !== plan.price) warnings.push(`দাম মেলেনি: মেসেজে ${this.money(total)}, প্ল্যানের দাম ${this.money(plan.price)}`);
+    if (plan && plan.bankOnly && pm && !pm.bank) warnings.push('এই প্ল্যান শুধু Bank transfer-এর, কিন্তু অন্য মাধ্যমে পাঠানো হয়েছে');
+
+    return this.saveOrder(from, {
+      plan: plan ? plan.siteName : planName || '(অজানা)',
+      duration: field('Duration') || (plan ? plan.duration : ''),
+      total,
+      name: field('Name') || '(নাম নেই)',
+      email: email || null,
+      shared: !email,
+      payment: pm ? pm.key : payRaw,
+      sender: field('Sent from'),
+      trx,
+      source: 'website',
+      warning: warnings.join('; ') || undefined,
+    });
+  }
+
   statusText(from) {
     const orders = this.store.byCustomer(from).slice(-5).reverse();
-    if (!orders.length) return 'আপনার কোনো অর্ডার নেই। অর্ডার করতে লিখুন *order*';
-    const label = { pending: '⏳ প্রক্রিয়াধীন', delivered: '✅ ডেলিভারি হয়েছে', cancelled: '❌ বাতিল' };
+    if (!orders.length) return 'আপনার কোনো অর্ডার পাইনি। অর্ডার করতে লিখুন *order*';
     return (
       '📦 *আপনার সাম্প্রতিক অর্ডার*\n\n' +
-      orders.map(o => `*${o.id}* — ${this.money(o.total)} — ${label[o.status] || o.status}`).join('\n')
+      orders.map(o => `*${o.id}*: ${o.plan}, ${this.money(o.total)}\n${STATUS[o.status] || o.status}`).join('\n\n')
     );
   }
 
-  adminOrderText(o) {
-    const { text } = this.cartSummary(o.items);
+  // ---------- অ্যাডমিন ----------
+  adminHelp() {
     return (
-      `🔔 *নতুন অর্ডার ${o.id}*\n\n${text}\n*মোট: ${this.money(o.total)}*\n\n` +
-      `👤 ${o.name}\n📍 ${o.address}\n📞 +${o.customer}\n\n` +
-      `ডেলিভারি হলে লিখুন: *delivered ${o.id}*`
+      '🛠️ *অ্যাডমিন কমান্ড*\n\n' +
+      '*orders*: চলমান সব অর্ডার\n' +
+      '*order NX1001*: একটা অর্ডারের বিস্তারিত\n' +
+      '*ok NX1001*: পেমেন্ট পেয়েছি (কাস্টমারকে জানাবে)\n' +
+      '*active NX1001*: প্ল্যান Active হয়েছে (কাস্টমারকে জানাবে)\n' +
+      '*reject NX1001 কারণ*: অর্ডার বাতিল\n' +
+      '*send NX1001 লেখা*: কাস্টমারকে মেসেজ (যেমন Shared-এর লগইন)\n' +
+      '*send 01712345678 লেখা*: যেকোনো নম্বরে মেসেজ\n' +
+      '*bot on 01712345678*: ওই কাস্টমারের জন্য bot আবার চালু'
     );
   }
 
-  // অ্যাডমিন কমান্ড: orders / delivered ORD1001 / reject ORD1001
-  handleAdmin(text) {
-    const to = this.adminNumber;
-    if (text === 'orders') {
-      const list = this.store.pending();
-      if (!list.length) return [{ to, text: 'কোনো pending অর্ডার নেই ✅' }];
-      return [{
-        to,
-        text:
-          `📋 *Pending অর্ডার (${list.length})*\n\n` +
-          list.map(o => `*${o.id}* — ${o.name} — ${this.money(o.total)}\n📍 ${o.address}`).join('\n\n'),
-      }];
+  handleAdmin(raw) {
+    const to = this.admin;
+    const say = text => [{ to, text }];
+    const t = normalize(raw);
+    const idRe = '(nx\\d+)';
+
+    if (t === 'admin' || t === 'adminhelp' || t === 'admin help') return say(this.adminHelp());
+
+    if (t === 'orders') {
+      const list = this.store.open();
+      if (!list.length) return say('কোনো চলমান অর্ডার নেই ✅');
+      return say(
+        `📋 *চলমান অর্ডার (${list.length})*\n\n` +
+          list.map(o => `*${o.id}*: ${o.plan}, ${this.money(o.total)}\n${o.name} · ${o.payment} · ${o.trx}\n${STATUS[o.status]}`).join('\n\n'),
+      );
     }
-    const m = text.match(/^(delivered|reject)\s+(ord\d+)$/);
+
+    let m = t.match(new RegExp(`^order ${idRe}$`));
     if (m) {
-      const status = m[1] === 'delivered' ? 'delivered' : 'cancelled';
-      const o = this.store.setStatus(m[2], status);
-      if (!o) return [{ to, text: `${m[2].toUpperCase()} নামে কোনো অর্ডার নেই` }];
-      const customerMsg = status === 'delivered'
-        ? `✅ আপনার অর্ডার *${o.id}* ডেলিভারি হয়েছে। আমাদের সাথে থাকার জন্য ধন্যবাদ! 🙏`
-        : `❌ দুঃখিত, আপনার অর্ডার *${o.id}* বাতিল করা হয়েছে। বিস্তারিত জানতে আমাদের কল করুন।`;
+      const o = this.store.get(m[1]);
+      return say(o ? `*${o.id}* (${STATUS[o.status] || o.status})\n\n${this.orderLines(o)}\n📞 +${o.customer}` : `${m[1].toUpperCase()} নামে কোনো অর্ডার নেই`);
+    }
+
+    m = t.match(new RegExp(`^(ok|active|reject) ${idRe}(?: (.*))?$`));
+    if (m) {
+      const [, cmd, id] = m;
+      const reason = raw.trim().split(/\s+/).slice(2).join(' ');
+      const status = { ok: 'verified', active: 'active', reject: 'rejected' }[cmd];
+      const o = this.store.setStatus(id, status);
+      if (!o) return say(`${id.toUpperCase()} নামে কোনো অর্ডার নেই`);
+      const customerMsg = {
+        verified: `💰 আপনার অর্ডার *${o.id}*-এর পেমেন্ট পেয়েছি। ${o.plan} Activation শুরু হয়েছে, শীঘ্রই জানাব।`,
+        active: o.shared
+          ? `✅ আপনার *${o.plan}* রেডি! লগইন তথ্য এই চ্যাটে পাঠানো হয়েছে/হচ্ছে।\n\n⚠️ পাসওয়ার্ড বা সেটিংস পরিবর্তন করবেন না, লগইন অন্য কাউকে দেবেন না।`
+          : `✅ আপনার *${o.plan}* Active হয়েছে!\n📧 ${o.email} দিয়ে লগইন করে দেখুন।\n\n🛡️ মেয়াদের মধ্যে কোনো সমস্যা হলে এখানে জানাবেন, Warranty-তে ঠিক করে দেব।\nNexora AI থেকে কেনার জন্য ধন্যবাদ 🙏`,
+        rejected: `❌ দুঃখিত, আপনার অর্ডার *${o.id}* বাতিল করা হয়েছে।${reason ? `\nকারণ: ${reason}` : ''}\nপ্রশ্ন থাকলে এখানে লিখুন।`,
+      }[status];
       return [
-        { to, text: `${o.id} → ${status} ✔️ (কাস্টমারকে জানানো হয়েছে)` },
+        { to, text: `${o.id} → ${STATUS[status]} ✔️ (কাস্টমারকে জানানো হয়েছে)` },
         { to: o.customer, text: customerMsg },
       ];
     }
-    return null; // অ্যাডমিন কমান্ড না হলে সাধারণ কাস্টমারের মতো ব্যবহার
+
+    m = raw.trim().match(/^send\s+(\S+)\s+([\s\S]+)$/i);
+    if (m) {
+      const o = /^nx\d+$/i.test(m[1]) ? this.store.get(m[1]) : null;
+      const target = o ? o.customer : normNumber(m[1]);
+      if (!/^\d{10,15}$/.test(target)) return say('নম্বর বা অর্ডার আইডি ঠিক নেই। যেমন: *send NX1001 আপনার লগইন: ...*');
+      return [{ to, text: `✔️ +${target}-কে পাঠানো হয়েছে` }, { to: target, text: m[2] }];
+    }
+
+    m = t.match(/^bot on (\S+)$/);
+    if (m) {
+      const n = normNumber(m[1]);
+      this.humanMode.delete(n);
+      return say(`🤖 +${n}-এর জন্য bot আবার চালু`);
+    }
+
+    return null; // অ্যাডমিন কমান্ড না হলে সাধারণ কাস্টমারের মতো উত্তর
   }
 }
 
-module.exports = { Bot, normalize };
+module.exports = { Bot, normalize, normNumber };

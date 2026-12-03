@@ -1,11 +1,13 @@
 // অর্ডারগুলো data/orders.json ফাইলে সেভ হয়।
-// বড় প্রজেক্টে এখানে MongoDB / MySQL / Google Sheets বসাতে পারেন।
+// .env-এ ORDERS_URL দিলে ওয়েবসাইটের মতোই Google Sheet-এও যোগ হবে
+// (nexora-ai repo-র orders-apps-script.gs এর web app URL)।
 const fs = require('fs');
 const path = require('path');
 
 class OrderStore {
-  constructor(file = path.join(__dirname, '..', 'data', 'orders.json')) {
+  constructor({ file = path.join(__dirname, '..', 'data', 'orders.json'), sheetUrl = process.env.ORDERS_URL } = {}) {
     this.file = file;
+    this.sheetUrl = sheetUrl || null;
     this.orders = [];
     if (file && fs.existsSync(file)) {
       try {
@@ -23,29 +25,46 @@ class OrderStore {
   }
 
   add(order) {
-    const id = 'ORD' + String(this.orders.length + 1001);
-    const full = { id, status: 'pending', createdAt: new Date().toISOString(), ...order };
+    const id = 'NX' + String(this.orders.length + 1001);
+    const full = { id, status: 'new', createdAt: new Date().toISOString(), ...order };
     this.orders.push(full);
     this.save();
+    this.pushToSheet(full);
     return full;
+  }
+
+  // Google Sheet-এ পাঠানো; ব্যর্থ হলেও bot থামবে না
+  pushToSheet(o) {
+    if (!this.sheetUrl) return;
+    const body = JSON.stringify({
+      plan: o.plan, total: `৳${o.total}`, name: o.name, email: o.email || '(shared: send login)',
+      payment: o.payment, sender: o.sender, trx: o.trx,
+    });
+    fetch(this.sheetUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body })
+      .catch(err => console.error('Google Sheet-এ পাঠানো যায়নি:', err.message));
   }
 
   get(id) {
     return this.orders.find(o => o.id.toLowerCase() === String(id).toLowerCase());
   }
 
+  byTrx(trx) {
+    return this.orders.find(o => o.trx && o.trx.toUpperCase() === String(trx).toUpperCase() && o.status !== 'rejected');
+  }
+
   byCustomer(customer) {
     return this.orders.filter(o => o.customer === customer);
   }
 
-  pending() {
-    return this.orders.filter(o => o.status === 'pending');
+  open() {
+    return this.orders.filter(o => o.status === 'new' || o.status === 'verified');
   }
 
   setStatus(id, status) {
     const o = this.get(id);
     if (!o) return null;
     o.status = status;
+    o.updatedAt = new Date().toISOString();
     this.save();
     return o;
   }

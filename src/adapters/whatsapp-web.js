@@ -24,13 +24,14 @@ client.on('disconnected', reason => console.log('⚠️ Disconnected:', reason))
 client.on('message', async msg => {
   // গ্রুপ, স্ট্যাটাস আর নিজের মেসেজ এড়িয়ে চলুন
   if (msg.from.endsWith('@g.us') || msg.from === 'status@broadcast' || msg.fromMe) return;
-  if (msg.type !== 'chat') return;
+  const media = msg.hasMedia || ['image', 'document', 'video', 'audio', 'ptt', 'sticker'].includes(msg.type);
+  if (msg.type !== 'chat' && !media) return;
 
   const from = msg.from.replace(/@.*$/, '');
-  console.log(`📩 ${from}: ${msg.body}`);
+  console.log(`📩 ${from}: ${msg.body || `[${msg.type}]`}`);
 
   try {
-    for (const out of bot.handle(from, msg.body)) {
+    for (const out of bot.handle(from, media ? '' : msg.body, { media })) {
       if (out.to === from) await msg.reply(out.text);
       else await client.sendMessage(`${out.to}@c.us`, out.text);
     }
